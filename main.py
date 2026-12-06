@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
 
+from chart import render_vma_chart
 from indicator import evaluate_vma
 from notifier import send_all_alerts
 from state_store import append_alert, load_state, record_api_call, save_state
@@ -150,6 +151,16 @@ def run_check_cycle(
     if send_test_email:
         tf_label = "15m" if config.interval == "15min" else config.interval
         sig_label = signal_name or ("BULLISH" if curr_color == "GREEN" else "BEARISH")
+        chart_png = render_vma_chart(
+            df=result["df"],
+            symbol=config.symbol,
+            timeframe=tf_label,
+            signal=sig_label,
+            curr_color=curr_color,
+            close_price=close_price,
+            vwema_value=vwema_val,
+            candle_time=candle_time,
+        )
         results = send_all_alerts(
             gmail_user=config.gmail_user,
             gmail_app_password=config.gmail_app_password,
@@ -165,6 +176,7 @@ def run_check_cycle(
             ntfy_topic=config.ntfy_topic,
             ntfy_server=config.ntfy_server,
             is_test=True,
+            chart_png=chart_png,
         )
         email_ok, email_err = results.get("email", (False, "Not sent"))
         if not email_ok:
@@ -183,8 +195,18 @@ def run_check_cycle(
         if state.get("last_alerted_candle_time") == candle_time:
             logger.info("Duplicate candle %s already alerted; skipping email.", candle_time)
         else:
-            logger.info("VMA flip detected (%s)! Sending alerts in parallel...", signal_name)
+            logger.info("VMA flip detected (%s)! Rendering chart & sending alerts in parallel...", signal_name)
             tf_label = "15m" if config.interval == "15min" else config.interval
+            chart_png = render_vma_chart(
+                df=result["df"],
+                symbol=config.symbol,
+                timeframe=tf_label,
+                signal=signal_name,
+                curr_color=curr_color,
+                close_price=close_price,
+                vwema_value=vwema_val,
+                candle_time=candle_time,
+            )
             results = send_all_alerts(
                 gmail_user=config.gmail_user,
                 gmail_app_password=config.gmail_app_password,
@@ -200,6 +222,7 @@ def run_check_cycle(
                 ntfy_topic=config.ntfy_topic,
                 ntfy_server=config.ntfy_server,
                 is_test=False,
+                chart_png=chart_png,
             )
             email_ok, err_msg = results.get("email", (False, "Not sent"))
             if email_ok:

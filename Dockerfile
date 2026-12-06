@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py app.py twelvedata_client.py indicator.py notifier.py state_store.py ./
+COPY main.py app.py chart.py twelvedata_client.py indicator.py notifier.py state_store.py ./
 
 RUN mkdir -p /app/data
 

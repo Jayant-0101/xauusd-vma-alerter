@@ -28,7 +28,7 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: pip install requests pandas numpy python-dotenv
+        run: pip install requests pandas numpy python-dotenv matplotlib
 
       - name: Restore VMA state
         uses: actions/cache@v4
