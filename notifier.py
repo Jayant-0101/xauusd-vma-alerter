@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 import smtplib
+from typing import Dict, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
+
+_NTFY_SESSION = requests.Session()
+_NTFY_SESSION.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=4))
+_NTFY_SESSION.mount("http://", HTTPAdapter(pool_connections=4, pool_maxsize=4))
 
 
 def send_vma_alert_email(
@@ -21,7 +28,7 @@ def send_vma_alert_email(
     vwema_value: float,
     candle_time: str,
     is_test: bool = False,
-    timeout: int = 20,
+    timeout: int = 10,
 ) -> None:
     """Send a formatted HTML + plain-text alert email via Gmail SMTP_SSL (port 465)."""
     if not gmail_user or "your_email" in gmail_user:
@@ -102,7 +109,7 @@ def send_ntfy_alert(
     candle_time: str,
     ntfy_server: str = "https://ntfy.sh",
     is_test: bool = False,
-    timeout: int = 10,
+    timeout: int = 6,
 ) -> None:
     """Send an instant push notification via ntfy.sh (no SIM or account required)."""
     topic = ntfy_topic.strip()
@@ -128,7 +135,7 @@ def send_ntfy_alert(
         f"Candle: {candle_time}"
     )
 
-    resp = requests.post(
+    resp = _NTFY_SESSION.post(
         url,
         data=body.encode("utf-8"),
         headers={
@@ -139,3 +146,65 @@ def send_ntfy_alert(
         timeout=timeout,
     )
     resp.raise_for_status()
+
+
+def send_all_alerts(
+    gmail_user: str,
+    gmail_app_password: str,
+    recipient_email: str,
+    symbol: str,
+    timeframe: str,
+    signal: str,
+    curr_color: str,
+    prev_color: str,
+    close_price: float,
+    vwema_value: float,
+    candle_time: str,
+    ntfy_topic: str = "",
+    ntfy_server: str = "https://ntfy.sh",
+    is_test: bool = False,
+) -> Dict[str, Tuple[bool, str]]:
+    """Dispatch Gmail SMTP and ntfy.sh alerts concurrently for lowest latency."""
+    results: Dict[str, Tuple[bool, str]] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = {
+            "email": pool.submit(
+                send_vma_alert_email,
+                gmail_user=gmail_user,
+                gmail_app_password=gmail_app_password,
+                recipient_email=recipient_email,
+                symbol=symbol,
+                timeframe=timeframe,
+                signal=signal,
+                curr_color=curr_color,
+                prev_color=prev_color,
+                close_price=close_price,
+                vwema_value=vwema_value,
+                candle_time=candle_time,
+                is_test=is_test,
+            )
+        }
+        if ntfy_topic and ntfy_topic.strip():
+            futures["ntfy"] = pool.submit(
+                send_ntfy_alert,
+                ntfy_topic=ntfy_topic,
+                symbol=symbol,
+                timeframe=timeframe,
+                signal=signal,
+                curr_color=curr_color,
+                prev_color=prev_color,
+                close_price=close_price,
+                vwema_value=vwema_value,
+                candle_time=candle_time,
+                ntfy_server=ntfy_server,
+                is_test=is_test,
+            )
+
+        for channel, fut in futures.items():
+            try:
+                fut.result()
+                results[channel] = (True, "")
+            except Exception as exc:
+                results[channel] = (False, str(exc))
+
+    return results

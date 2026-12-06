@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from main import Config, run_check_cycle
-from notifier import send_ntfy_alert, send_vma_alert_email
+from notifier import send_all_alerts
 from state_store import load_state
 
 st.set_page_config(
@@ -77,7 +77,7 @@ with b1:
     if st.button("Send Test Email", use_container_width=True):
         try:
             if snapshot:
-                send_vma_alert_email(
+                results = send_all_alerts(
                     gmail_user=config.gmail_user,
                     gmail_app_password=config.gmail_app_password,
                     recipient_email=config.alert_recipient_email,
@@ -89,22 +89,13 @@ with b1:
                     close_price=snapshot["close"],
                     vwema_value=snapshot["vwema"],
                     candle_time=snapshot["candle_time"],
+                    ntfy_topic=config.ntfy_topic,
+                    ntfy_server=config.ntfy_server,
                     is_test=True,
                 )
-                if config.ntfy_topic:
-                    send_ntfy_alert(
-                        ntfy_topic=config.ntfy_topic,
-                        ntfy_server=config.ntfy_server,
-                        symbol=config.symbol,
-                        timeframe="15m",
-                        signal=snapshot.get("signal") or ("BULLISH" if snapshot["curr_color"] == "GREEN" else "BEARISH"),
-                        curr_color=snapshot["curr_color"],
-                        prev_color=snapshot["prev_color"],
-                        close_price=snapshot["close"],
-                        vwema_value=snapshot["vwema"],
-                        candle_time=snapshot["candle_time"],
-                        is_test=True,
-                    )
+                email_ok, email_err = results.get("email", (False, "Not sent"))
+                if not email_ok:
+                    raise RuntimeError(email_err)
             else:
                 run_check_cycle(config, send_test_email=True)
             st.success(f"Test email sent to {config.alert_recipient_email}!")

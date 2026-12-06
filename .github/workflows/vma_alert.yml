@@ -51,7 +51,7 @@ jobs:
             python main.py --test-email
           else
             if [ "${{ github.event_name }}" = "schedule" ]; then
-              sleep 5
+              sleep 1
             fi
             python main.py --once
           fi

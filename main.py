@@ -10,12 +10,12 @@ import os
 import signal
 import sys
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
 
 from indicator import evaluate_vma
-from notifier import send_ntfy_alert, send_vma_alert_email
+from notifier import send_all_alerts
 from state_store import append_alert, load_state, record_api_call, save_state
 from twelvedata_client import fetch_closed_candles
 
@@ -44,7 +44,7 @@ class Config:
     symbol: str = "XAU/USD"
     interval: str = "15min"
     outputsize: int = 100
-    poll_delay_seconds: int = 4
+    poll_delay_seconds: int = 1
     skip_weekends: bool = True
     state_file: str = "data/state.json"
     ntfy_topic: str = ""
@@ -61,7 +61,7 @@ class Config:
             symbol=os.getenv("SYMBOL", "XAU/USD").strip(),
             interval=os.getenv("INTERVAL", "15min").strip(),
             outputsize=int(os.getenv("OUTPUTSIZE", "100")),
-            poll_delay_seconds=int(os.getenv("POLL_DELAY_SECONDS", "4")),
+            poll_delay_seconds=int(os.getenv("POLL_DELAY_SECONDS", "1")),
             skip_weekends=os.getenv("SKIP_WEEKENDS", "true").strip().lower() in ("1", "true", "yes"),
             state_file=os.getenv("STATE_FILE", "data/state.json").strip(),
             ntfy_topic=os.getenv("NTFY_TOPIC", "").strip(),
@@ -92,7 +92,11 @@ def next_15m_wake_utc(now_utc: datetime, delay_seconds: int = 4) -> datetime:
     return current_boundary + timedelta(minutes=15, seconds=delay_seconds)
 
 
-def run_check_cycle(config: Config, send_test_email: bool = False) -> Dict[str, Any]:
+def run_check_cycle(
+    config: Config,
+    send_test_email: bool = False,
+    expected_latest_open: Optional[datetime] = None,
+) -> Dict[str, Any]:
     """Fetch closed candles, evaluate VWEMA, and send email if color flipped."""
     state = load_state(config.state_file)
 
@@ -102,6 +106,7 @@ def run_check_cycle(config: Config, send_test_email: bool = False) -> Dict[str, 
             symbol=config.symbol,
             interval=config.interval,
             outputsize=config.outputsize,
+            expected_latest_open=expected_latest_open,
         )
         record_api_call(state, connected=True, message="OK")
     except Exception as exc:
@@ -145,7 +150,7 @@ def run_check_cycle(config: Config, send_test_email: bool = False) -> Dict[str, 
     if send_test_email:
         tf_label = "15m" if config.interval == "15min" else config.interval
         sig_label = signal_name or ("BULLISH" if curr_color == "GREEN" else "BEARISH")
-        send_vma_alert_email(
+        results = send_all_alerts(
             gmail_user=config.gmail_user,
             gmail_app_password=config.gmail_app_password,
             recipient_email=config.alert_recipient_email,
@@ -157,24 +162,20 @@ def run_check_cycle(config: Config, send_test_email: bool = False) -> Dict[str, 
             close_price=close_price,
             vwema_value=vwema_val,
             candle_time=candle_time,
+            ntfy_topic=config.ntfy_topic,
+            ntfy_server=config.ntfy_server,
             is_test=True,
         )
+        email_ok, email_err = results.get("email", (False, "Not sent"))
+        if not email_ok:
+            raise RuntimeError(f"Test email failed: {email_err}")
         logger.info("Test email sent successfully to %s.", config.alert_recipient_email)
-        if config.ntfy_topic:
-            send_ntfy_alert(
-                ntfy_topic=config.ntfy_topic,
-                ntfy_server=config.ntfy_server,
-                symbol=config.symbol,
-                timeframe=tf_label,
-                signal=sig_label,
-                curr_color=curr_color,
-                prev_color=prev_color,
-                close_price=close_price,
-                vwema_value=vwema_val,
-                candle_time=candle_time,
-                is_test=True,
-            )
-            logger.info("Test ntfy push sent to topic '%s'.", config.ntfy_topic)
+        if "ntfy" in results:
+            ntfy_ok, ntfy_err = results["ntfy"]
+            if ntfy_ok:
+                logger.info("Test ntfy push sent to topic '%s'.", config.ntfy_topic)
+            else:
+                logger.error("Failed to send test ntfy push: %s", ntfy_err)
         save_state(config.state_file, state)
         return result
 
@@ -182,51 +183,38 @@ def run_check_cycle(config: Config, send_test_email: bool = False) -> Dict[str, 
         if state.get("last_alerted_candle_time") == candle_time:
             logger.info("Duplicate candle %s already alerted; skipping email.", candle_time)
         else:
-            logger.info("VMA flip detected (%s)! Sending alerts...", signal_name)
+            logger.info("VMA flip detected (%s)! Sending alerts in parallel...", signal_name)
             tf_label = "15m" if config.interval == "15min" else config.interval
-            email_ok = True
-            err_msg = ""
-            try:
-                send_vma_alert_email(
-                    gmail_user=config.gmail_user,
-                    gmail_app_password=config.gmail_app_password,
-                    recipient_email=config.alert_recipient_email,
-                    symbol=config.symbol,
-                    timeframe=tf_label,
-                    signal=signal_name,
-                    curr_color=curr_color,
-                    prev_color=prev_color,
-                    close_price=close_price,
-                    vwema_value=vwema_val,
-                    candle_time=candle_time,
-                    is_test=False,
-                )
+            results = send_all_alerts(
+                gmail_user=config.gmail_user,
+                gmail_app_password=config.gmail_app_password,
+                recipient_email=config.alert_recipient_email,
+                symbol=config.symbol,
+                timeframe=tf_label,
+                signal=signal_name,
+                curr_color=curr_color,
+                prev_color=prev_color,
+                close_price=close_price,
+                vwema_value=vwema_val,
+                candle_time=candle_time,
+                ntfy_topic=config.ntfy_topic,
+                ntfy_server=config.ntfy_server,
+                is_test=False,
+            )
+            email_ok, err_msg = results.get("email", (False, "Not sent"))
+            if email_ok:
                 state["last_alerted_candle_time"] = candle_time
                 logger.info("Alert email sent to %s.", config.alert_recipient_email)
-            except Exception as exc:
-                email_ok = False
-                err_msg = str(exc)
-                logger.error("Failed to send alert email: %s", exc)
+            else:
+                logger.error("Failed to send alert email: %s", err_msg)
 
-            if config.ntfy_topic:
-                try:
-                    send_ntfy_alert(
-                        ntfy_topic=config.ntfy_topic,
-                        ntfy_server=config.ntfy_server,
-                        symbol=config.symbol,
-                        timeframe=tf_label,
-                        signal=signal_name,
-                        curr_color=curr_color,
-                        prev_color=prev_color,
-                        close_price=close_price,
-                        vwema_value=vwema_val,
-                        candle_time=candle_time,
-                        is_test=False,
-                    )
+            if "ntfy" in results:
+                ntfy_ok, ntfy_err = results["ntfy"]
+                if ntfy_ok:
                     state["last_alerted_candle_time"] = candle_time
                     logger.info("ntfy push sent to topic '%s'.", config.ntfy_topic)
-                except Exception as exc:
-                    logger.error("Failed to send ntfy push: %s", exc)
+                else:
+                    logger.error("Failed to send ntfy push: %s", ntfy_err)
 
             append_alert(
                 state,
@@ -289,8 +277,9 @@ def run_scheduler(config: Config) -> None:
             logger.info("Weekend market closure — skipping API call.")
             continue
 
+        expected_latest_open = wake_utc.replace(second=0, microsecond=0) - timedelta(minutes=15)
         try:
-            run_check_cycle(config)
+            run_check_cycle(config, expected_latest_open=expected_latest_open)
         except Exception:
             # Error already logged & recorded in state.json; continue running.
             pass
