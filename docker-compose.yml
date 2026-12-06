@@ -1,0 +1,22 @@
+services:
+  alerter:
+    build: .
+    container_name: xauusd-vma-alerter
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    command: ["python", "main.py"]
+
+  dashboard:
+    build: .
+    container_name: xauusd-vma-dashboard
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "8501:8501"
+    command: ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]

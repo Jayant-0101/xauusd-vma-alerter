@@ -1,0 +1,328 @@
+"""24/7 XAU/USD 15m VWEMA candle-close alerter."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import logging
+import os
+import signal
+import sys
+import time
+from typing import Any, Dict
+
+from dotenv import load_dotenv
+
+from indicator import evaluate_vma
+from notifier import send_ntfy_alert, send_vma_alert_email
+from state_store import append_alert, load_state, record_api_call, save_state
+from twelvedata_client import fetch_closed_candles
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("vma-alerter")
+
+_RUNNING = True
+
+
+def _handle_shutdown(signum: int, _frame: Any) -> None:
+    global _RUNNING
+    logger.info("Received signal %s, shutting down cleanly...", signum)
+    _RUNNING = False
+
+
+@dataclass(frozen=True)
+class Config:
+    twelvedata_api_key: str
+    gmail_user: str
+    gmail_app_password: str
+    alert_recipient_email: str
+    symbol: str = "XAU/USD"
+    interval: str = "15min"
+    outputsize: int = 100
+    poll_delay_seconds: int = 4
+    skip_weekends: bool = True
+    state_file: str = "data/state.json"
+    ntfy_topic: str = ""
+    ntfy_server: str = "https://ntfy.sh"
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        load_dotenv()
+        return cls(
+            twelvedata_api_key=os.getenv("TWELVEDATA_API_KEY", "").strip(),
+            gmail_user=os.getenv("GMAIL_USER", "").strip(),
+            gmail_app_password=os.getenv("GMAIL_APP_PASSWORD", "").strip(),
+            alert_recipient_email=os.getenv("ALERT_RECIPIENT_EMAIL", "").strip(),
+            symbol=os.getenv("SYMBOL", "XAU/USD").strip(),
+            interval=os.getenv("INTERVAL", "15min").strip(),
+            outputsize=int(os.getenv("OUTPUTSIZE", "100")),
+            poll_delay_seconds=int(os.getenv("POLL_DELAY_SECONDS", "4")),
+            skip_weekends=os.getenv("SKIP_WEEKENDS", "true").strip().lower() in ("1", "true", "yes"),
+            state_file=os.getenv("STATE_FILE", "data/state.json").strip(),
+            ntfy_topic=os.getenv("NTFY_TOPIC", "").strip(),
+            ntfy_server=os.getenv("NTFY_SERVER", "https://ntfy.sh").strip(),
+        )
+
+
+def is_gold_market_closed_utc(now_utc: datetime) -> bool:
+    """Return True during the weekend Forex/Gold closure (Fri 22:15 - Sun 21:45 UTC)."""
+    wd = now_utc.weekday()  # Mon=0 .. Sun=6
+    hm = now_utc.hour * 60 + now_utc.minute
+    if wd == 4 and hm >= 22 * 60 + 15:
+        return True
+    if wd == 5:
+        return True
+    if wd == 6 and hm < 21 * 60 + 45:
+        return True
+    return False
+
+
+def next_15m_wake_utc(now_utc: datetime, delay_seconds: int = 4) -> datetime:
+    """Compute the next :00/:15/:30/:45 UTC boundary plus delay_seconds."""
+    floored_minute = (now_utc.minute // 15) * 15
+    current_boundary = now_utc.replace(minute=floored_minute, second=0, microsecond=0)
+    candidate = current_boundary + timedelta(seconds=delay_seconds)
+    if now_utc < candidate:
+        return candidate
+    return current_boundary + timedelta(minutes=15, seconds=delay_seconds)
+
+
+def run_check_cycle(config: Config, send_test_email: bool = False) -> Dict[str, Any]:
+    """Fetch closed candles, evaluate VWEMA, and send email if color flipped."""
+    state = load_state(config.state_file)
+
+    try:
+        df = fetch_closed_candles(
+            api_key=config.twelvedata_api_key,
+            symbol=config.symbol,
+            interval=config.interval,
+            outputsize=config.outputsize,
+        )
+        record_api_call(state, connected=True, message="OK")
+    except Exception as exc:
+        logger.error("Twelve Data fetch failed: %s", exc)
+        record_api_call(state, connected=False, message=str(exc))
+        save_state(config.state_file, state)
+        raise
+
+    result = evaluate_vma(df)
+    candle_time = result["candle_time"]
+    curr_color = result["curr_color"]
+    prev_color = result["prev_color"]
+    close_price = result["close"]
+    vwema_val = result["vwema"]
+    signal_name = result["signal"]
+
+    state["latest_snapshot"] = {
+        "symbol": config.symbol,
+        "interval": config.interval,
+        "candle_time": candle_time,
+        "close": close_price,
+        "vwema": vwema_val,
+        "curr_color": curr_color,
+        "prev_color": prev_color,
+        "signal": signal_name,
+        "updated_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+    logger.info(
+        "%s %s | Closed: %s | Close: %.2f | VWEMA: %.4f | Color: %s (prev: %s) | API calls today: %d/800",
+        config.symbol,
+        config.interval,
+        candle_time,
+        close_price,
+        vwema_val,
+        curr_color,
+        prev_color,
+        state["api_calls_today"],
+    )
+
+    if send_test_email:
+        tf_label = "15m" if config.interval == "15min" else config.interval
+        sig_label = signal_name or ("BULLISH" if curr_color == "GREEN" else "BEARISH")
+        send_vma_alert_email(
+            gmail_user=config.gmail_user,
+            gmail_app_password=config.gmail_app_password,
+            recipient_email=config.alert_recipient_email,
+            symbol=config.symbol,
+            timeframe=tf_label,
+            signal=sig_label,
+            curr_color=curr_color,
+            prev_color=prev_color,
+            close_price=close_price,
+            vwema_value=vwema_val,
+            candle_time=candle_time,
+            is_test=True,
+        )
+        logger.info("Test email sent successfully to %s.", config.alert_recipient_email)
+        if config.ntfy_topic:
+            send_ntfy_alert(
+                ntfy_topic=config.ntfy_topic,
+                ntfy_server=config.ntfy_server,
+                symbol=config.symbol,
+                timeframe=tf_label,
+                signal=sig_label,
+                curr_color=curr_color,
+                prev_color=prev_color,
+                close_price=close_price,
+                vwema_value=vwema_val,
+                candle_time=candle_time,
+                is_test=True,
+            )
+            logger.info("Test ntfy push sent to topic '%s'.", config.ntfy_topic)
+        save_state(config.state_file, state)
+        return result
+
+    if signal_name in ("BULLISH", "BEARISH"):
+        if state.get("last_alerted_candle_time") == candle_time:
+            logger.info("Duplicate candle %s already alerted; skipping email.", candle_time)
+        else:
+            logger.info("VMA flip detected (%s)! Sending alerts...", signal_name)
+            tf_label = "15m" if config.interval == "15min" else config.interval
+            email_ok = True
+            err_msg = ""
+            try:
+                send_vma_alert_email(
+                    gmail_user=config.gmail_user,
+                    gmail_app_password=config.gmail_app_password,
+                    recipient_email=config.alert_recipient_email,
+                    symbol=config.symbol,
+                    timeframe=tf_label,
+                    signal=signal_name,
+                    curr_color=curr_color,
+                    prev_color=prev_color,
+                    close_price=close_price,
+                    vwema_value=vwema_val,
+                    candle_time=candle_time,
+                    is_test=False,
+                )
+                state["last_alerted_candle_time"] = candle_time
+                logger.info("Alert email sent to %s.", config.alert_recipient_email)
+            except Exception as exc:
+                email_ok = False
+                err_msg = str(exc)
+                logger.error("Failed to send alert email: %s", exc)
+
+            if config.ntfy_topic:
+                try:
+                    send_ntfy_alert(
+                        ntfy_topic=config.ntfy_topic,
+                        ntfy_server=config.ntfy_server,
+                        symbol=config.symbol,
+                        timeframe=tf_label,
+                        signal=signal_name,
+                        curr_color=curr_color,
+                        prev_color=prev_color,
+                        close_price=close_price,
+                        vwema_value=vwema_val,
+                        candle_time=candle_time,
+                        is_test=False,
+                    )
+                    state["last_alerted_candle_time"] = candle_time
+                    logger.info("ntfy push sent to topic '%s'.", config.ntfy_topic)
+                except Exception as exc:
+                    logger.error("Failed to send ntfy push: %s", exc)
+
+            append_alert(
+                state,
+                {
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "candle_time": candle_time,
+                    "signal": signal_name,
+                    "prev_color": prev_color,
+                    "curr_color": curr_color,
+                    "close": close_price,
+                    "vwema": vwema_val,
+                    "email_sent": email_ok,
+                    "error": err_msg,
+                },
+            )
+
+    save_state(config.state_file, state)
+    return result
+
+
+def run_scheduler(config: Config) -> None:
+    """Run 24/7 loop synced to 15-minute candle closes."""
+    signal.signal(signal.SIGINT, _handle_shutdown)
+    signal.signal(signal.SIGTERM, _handle_shutdown)
+
+    logger.info(
+        "Starting %s %s VWEMA alerter (delay=%ds, skip_weekends=%s)",
+        config.symbol,
+        config.interval,
+        config.poll_delay_seconds,
+        config.skip_weekends,
+    )
+
+    # Initial check on startup so state & dashboard populate immediately.
+    now_utc = datetime.now(timezone.utc)
+    if not (config.skip_weekends and is_gold_market_closed_utc(now_utc)):
+        try:
+            run_check_cycle(config)
+        except Exception:
+            pass
+    else:
+        logger.info("Gold market is closed for the weekend; waiting for Sunday open.")
+
+    while _RUNNING:
+        now_utc = datetime.now(timezone.utc)
+        wake_utc = next_15m_wake_utc(now_utc, config.poll_delay_seconds)
+        sleep_seconds = max(1.0, (wake_utc - now_utc).total_seconds())
+        logger.info("Next check scheduled at %s UTC (in %.1fs)", wake_utc.strftime("%H:%M:%S"), sleep_seconds)
+
+        # Sleep in short increments so SIGTERM/SIGINT exits promptly.
+        end_time = time.monotonic() + sleep_seconds
+        while _RUNNING and time.monotonic() < end_time:
+            time.sleep(min(1.0, max(0.0, end_time - time.monotonic())))
+
+        if not _RUNNING:
+            break
+
+        check_now = datetime.now(timezone.utc)
+        if config.skip_weekends and is_gold_market_closed_utc(check_now):
+            logger.info("Weekend market closure — skipping API call.")
+            continue
+
+        try:
+            run_check_cycle(config)
+        except Exception:
+            # Error already logged & recorded in state.json; continue running.
+            pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="XAU/USD 15m VWEMA Color-Flip Email Alerter")
+    parser.add_argument(
+        "--test-email",
+        action="store_true",
+        help="Test Twelve Data API connectivity and send a test Gmail alert, then exit.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single candle-close evaluation cycle and exit.",
+    )
+    args = parser.parse_args()
+
+    config = Config.from_env()
+
+    if args.test_email:
+        run_check_cycle(config, send_test_email=True)
+        return 0
+
+    if args.once:
+        run_check_cycle(config, send_test_email=False)
+        return 0
+
+    run_scheduler(config)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
