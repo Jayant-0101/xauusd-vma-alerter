@@ -401,6 +401,11 @@ def main() -> int:
         help="Run a single candle-close evaluation cycle and exit.",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force --once execution even during weekend market closure.",
+    )
+    parser.add_argument(
         "--replay-date",
         type=str,
         default="",
@@ -419,6 +424,10 @@ def main() -> int:
         return 0
 
     if args.once:
+        now_utc = datetime.now(timezone.utc)
+        if config.skip_weekends and not args.force and is_gold_market_closed_utc(now_utc):
+            logger.info("Weekend market closure — skipping --once API call (use --force to override).")
+            return 0
         run_check_cycle(config, send_test_email=False)
         return 0
 
