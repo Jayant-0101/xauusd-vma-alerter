@@ -308,6 +308,86 @@ def run_scheduler(config: Config) -> None:
             pass
 
 
+def replay_date_flip(config: Config, target_date: str) -> None:
+    """Find the last VWEMA color flip on target_date (YYYY-MM-DD UTC) and send the real alert + chart."""
+    df = fetch_closed_candles(
+        api_key=config.twelvedata_api_key,
+        symbol=config.symbol,
+        interval=config.interval,
+        outputsize=500,
+    )
+    eval_res = evaluate_vma(df)
+    data = eval_res["df"]
+    date_mask = data["datetime"].dt.strftime("%Y-%m-%d") == target_date
+    flip_mask = (data["vma_color"] != data["vma_color"].shift(1)) & (data.index > 0)
+    flips = data[date_mask & flip_mask]
+    if flips.empty:
+        raise RuntimeError(f"No VWEMA color flip found on {target_date} (UTC).")
+
+    flip_idx = int(flips.index[-1])
+    curr_row = data.iloc[flip_idx]
+    prev_row = data.iloc[flip_idx - 1]
+    curr_color = str(curr_row["vma_color"])
+    prev_color = str(prev_row["vma_color"])
+    signal_name = "BULLISH" if curr_color == "GREEN" else "BEARISH"
+    close_price = float(curr_row["close"])
+    vwema_val = float(curr_row["vwema"])
+    candle_dt = curr_row["datetime"]
+    candle_time = candle_dt.isoformat() if hasattr(candle_dt, "isoformat") else str(candle_dt)
+
+    tf_label = "15m" if config.interval == "15min" else config.interval
+    df_at_flip = data.iloc[: flip_idx + 1].copy()
+
+    logger.info(
+        "Replaying last flip on %s: %s (%s -> %s) @ %s | Close: %.2f | VWEMA: %.4f",
+        target_date,
+        signal_name,
+        prev_color,
+        curr_color,
+        candle_time,
+        close_price,
+        vwema_val,
+    )
+    chart_png = render_vma_chart(
+        df=df_at_flip,
+        symbol=config.symbol,
+        timeframe=tf_label,
+        signal=signal_name,
+        curr_color=curr_color,
+        close_price=close_price,
+        vwema_value=vwema_val,
+        candle_time=candle_time,
+    )
+    results = send_all_alerts(
+        gmail_user=config.gmail_user,
+        gmail_app_password=config.gmail_app_password,
+        recipient_email=config.alert_recipient_email,
+        symbol=config.symbol,
+        timeframe=tf_label,
+        signal=signal_name,
+        curr_color=curr_color,
+        prev_color=prev_color,
+        close_price=close_price,
+        vwema_value=vwema_val,
+        candle_time=candle_time,
+        ntfy_topic=config.ntfy_topic,
+        ntfy_server=config.ntfy_server,
+        is_test=False,
+        chart_png=chart_png,
+    )
+    email_ok, email_err = results.get("email", (False, "Not sent"))
+    if email_ok:
+        logger.info("Replay alert email sent to %s.", config.alert_recipient_email)
+    else:
+        logger.error("Failed to send replay alert email: %s", email_err)
+    if "ntfy" in results:
+        ntfy_ok, ntfy_err = results["ntfy"]
+        if ntfy_ok:
+            logger.info("Replay ntfy push sent to topic '%s'.", config.ntfy_topic)
+        else:
+            logger.error("Failed to send replay ntfy push: %s", ntfy_err)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="XAU/USD 15m VWEMA Color-Flip Email Alerter")
     parser.add_argument(
@@ -320,9 +400,19 @@ def main() -> int:
         action="store_true",
         help="Run a single candle-close evaluation cycle and exit.",
     )
+    parser.add_argument(
+        "--replay-date",
+        type=str,
+        default="",
+        help="Replay the last color flip on YYYY-MM-DD (UTC) as a real alert with chart.",
+    )
     args = parser.parse_args()
 
     config = Config.from_env()
+
+    if args.replay_date:
+        replay_date_flip(config, args.replay_date.strip())
+        return 0
 
     if args.test_email:
         run_check_cycle(config, send_test_email=True)

@@ -11,6 +11,11 @@ on:
         required: false
         default: "false"
         type: boolean
+      replay_date:
+        description: "Replay last flip on YYYY-MM-DD (UTC) as a real alert"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   check-vma:
@@ -47,7 +52,9 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: https://ntfy.sh
         run: |
-          if [ "${{ github.event.inputs.test_email }}" = "true" ]; then
+          if [ -n "${{ github.event.inputs.replay_date }}" ]; then
+            python main.py --replay-date "${{ github.event.inputs.replay_date }}"
+          elif [ "${{ github.event.inputs.test_email }}" = "true" ]; then
             python main.py --test-email
           else
             if [ "${{ github.event_name }}" = "schedule" ]; then
