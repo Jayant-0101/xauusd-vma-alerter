@@ -61,14 +61,20 @@ def save_state(state_file: str, state: Dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
-def record_api_call(state: Dict[str, Any], connected: bool, message: str) -> None:
-    """Increment today's API call counter and update connection status."""
+def record_api_call(
+    state: Dict[str, Any],
+    connected: bool,
+    message: str,
+    increment_counter: bool = True,
+) -> None:
+    """Update connection status and optionally increment Twelve Data's daily call counter."""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if state.get("api_calls_date") != today:
         state["api_calls_date"] = today
         state["api_calls_today"] = 0
 
-    state["api_calls_today"] = int(state.get("api_calls_today", 0)) + 1
+    if increment_counter:
+        state["api_calls_today"] = int(state.get("api_calls_today", 0)) + 1
     state["api_status"] = {
         "connected": connected,
         "message": message,

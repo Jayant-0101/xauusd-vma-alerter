@@ -11,6 +11,7 @@ import signal
 import sys
 import time
 from typing import Any, Dict, Optional
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
@@ -18,7 +19,7 @@ from chart import render_vma_chart
 from indicator import evaluate_vma
 from notifier import send_all_alerts
 from state_store import append_alert, load_state, record_api_call, save_state
-from twelvedata_client import fetch_closed_candles
+from twelvedata_client import fetch_candles_with_source
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,12 +45,13 @@ class Config:
     alert_recipient_email: str
     symbol: str = "XAU/USD"
     interval: str = "15min"
-    outputsize: int = 100
+    outputsize: int = 500
     poll_delay_seconds: int = 1
     skip_weekends: bool = True
     state_file: str = "data/state.json"
     ntfy_topic: str = ""
     ntfy_server: str = "https://ntfy.sh"
+    data_source: str = "auto"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -61,24 +63,29 @@ class Config:
             alert_recipient_email=os.getenv("ALERT_RECIPIENT_EMAIL", "").strip(),
             symbol=os.getenv("SYMBOL", "XAU/USD").strip(),
             interval=os.getenv("INTERVAL", "15min").strip(),
-            outputsize=int(os.getenv("OUTPUTSIZE", "100")),
+            outputsize=int(os.getenv("OUTPUTSIZE", "500")),
             poll_delay_seconds=int(os.getenv("POLL_DELAY_SECONDS", "1")),
             skip_weekends=os.getenv("SKIP_WEEKENDS", "true").strip().lower() in ("1", "true", "yes"),
             state_file=os.getenv("STATE_FILE", "data/state.json").strip(),
             ntfy_topic=os.getenv("NTFY_TOPIC", "").strip(),
             ntfy_server=os.getenv("NTFY_SERVER", "https://ntfy.sh").strip(),
+            data_source=os.getenv("DATA_SOURCE", "auto").strip().lower(),
         )
 
 
+_NY_TZ = ZoneInfo("America/New_York")
+
+
 def is_gold_market_closed_utc(now_utc: datetime) -> bool:
-    """Return True during the weekend Forex/Gold closure (Fri 22:15 - Sun 21:45 UTC)."""
-    wd = now_utc.weekday()  # Mon=0 .. Sun=6
-    hm = now_utc.hour * 60 + now_utc.minute
-    if wd == 4 and hm >= 22 * 60 + 15:
+    """Return True during the NY weekend Gold closure (Fri 17:15 ET - Sun 18:00 ET)."""
+    et_now = now_utc.astimezone(_NY_TZ)
+    wd = et_now.weekday()  # Mon=0 .. Sun=6
+    hm = et_now.hour * 60 + et_now.minute
+    if wd == 4 and hm >= 17 * 60 + 15:
         return True
     if wd == 5:
         return True
-    if wd == 6 and hm < 21 * 60 + 45:
+    if wd == 6 and hm < 18 * 60:
         return True
     return False
 
@@ -102,21 +109,33 @@ def run_check_cycle(
     state = load_state(config.state_file)
 
     try:
-        df = fetch_closed_candles(
+        df, source_name = fetch_candles_with_source(
             api_key=config.twelvedata_api_key,
             symbol=config.symbol,
             interval=config.interval,
             outputsize=config.outputsize,
+            data_source=config.data_source,
             expected_latest_open=expected_latest_open,
         )
-        record_api_call(state, connected=True, message="OK")
+        record_api_call(
+            state,
+            connected=True,
+            message=f"OK ({source_name})",
+            increment_counter=(source_name == "twelvedata"),
+        )
     except Exception as exc:
-        logger.error("Twelve Data fetch failed: %s", exc)
-        record_api_call(state, connected=False, message=str(exc))
+        logger.error("Market data fetch failed: %s", exc)
+        record_api_call(
+            state,
+            connected=False,
+            message=str(exc),
+            increment_counter=False,
+        )
         save_state(config.state_file, state)
         raise
 
     result = evaluate_vma(df)
+    result["data_source"] = source_name
     candle_time = result["candle_time"]
     curr_color = result["curr_color"]
     prev_color = result["prev_color"]
@@ -127,6 +146,7 @@ def run_check_cycle(
     state["latest_snapshot"] = {
         "symbol": config.symbol,
         "interval": config.interval,
+        "data_source": source_name,
         "candle_time": candle_time,
         "close": close_price,
         "vwema": vwema_val,
@@ -137,9 +157,10 @@ def run_check_cycle(
     }
 
     logger.info(
-        "%s %s | Closed: %s | Close: %.2f | VWEMA: %.4f | Color: %s (prev: %s) | API calls today: %d/800",
+        "%s %s [%s] | Closed: %s | Close: %.2f | VWEMA: %.4f | Color: %s (prev: %s) | TD calls today: %d/800",
         config.symbol,
         config.interval,
+        source_name,
         candle_time,
         close_price,
         vwema_val,
@@ -155,11 +176,12 @@ def run_check_cycle(
             df=result["df"],
             symbol=config.symbol,
             timeframe=tf_label,
-            signal=sig_label,
+            signal=signal_name,
             curr_color=curr_color,
             close_price=close_price,
             vwema_value=vwema_val,
             candle_time=candle_time,
+            source_label=source_name,
         )
         results = send_all_alerts(
             gmail_user=config.gmail_user,
@@ -206,6 +228,7 @@ def run_check_cycle(
                 close_price=close_price,
                 vwema_value=vwema_val,
                 candle_time=candle_time,
+                source_label=source_name,
             )
             results = send_all_alerts(
                 gmail_user=config.gmail_user,
@@ -310,17 +333,31 @@ def run_scheduler(config: Config) -> None:
 
 def replay_date_flip(config: Config, target_date: str) -> None:
     """Find the last VWEMA color flip on target_date (YYYY-MM-DD UTC) and send the real alert + chart."""
-    df = fetch_closed_candles(
+    df, source_name = fetch_candles_with_source(
         api_key=config.twelvedata_api_key,
         symbol=config.symbol,
         interval=config.interval,
-        outputsize=500,
+        outputsize=max(config.outputsize, 500),
+        data_source=config.data_source,
     )
     eval_res = evaluate_vma(df)
     data = eval_res["df"]
     date_mask = data["datetime"].dt.strftime("%Y-%m-%d") == target_date
     flip_mask = (data["vma_color"] != data["vma_color"].shift(1)) & (data.index > 0)
     flips = data[date_mask & flip_mask]
+    if flips.empty and source_name != "twelvedata" and config.twelvedata_api_key:
+        df, source_name = fetch_candles_with_source(
+            api_key=config.twelvedata_api_key,
+            symbol=config.symbol,
+            interval=config.interval,
+            outputsize=500,
+            data_source="twelvedata",
+        )
+        eval_res = evaluate_vma(df)
+        data = eval_res["df"]
+        date_mask = data["datetime"].dt.strftime("%Y-%m-%d") == target_date
+        flip_mask = (data["vma_color"] != data["vma_color"].shift(1)) & (data.index > 0)
+        flips = data[date_mask & flip_mask]
     if flips.empty:
         raise RuntimeError(f"No VWEMA color flip found on {target_date} (UTC).")
 
@@ -357,6 +394,7 @@ def replay_date_flip(config: Config, target_date: str) -> None:
         close_price=close_price,
         vwema_value=vwema_val,
         candle_time=candle_time,
+        source_label=source_name,
     )
     results = send_all_alerts(
         gmail_user=config.gmail_user,

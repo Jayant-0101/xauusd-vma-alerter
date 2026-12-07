@@ -30,16 +30,16 @@ snapshot = state.get("latest_snapshot")
 col1, col2 = st.columns(2)
 with col1:
     if connected is True:
-        st.success("API Status: Connected")
+        st.success(f"Feed Status: Connected ({api_status.get('message', 'OK')})")
     elif connected is False:
-        st.error(f"API Status: Error — {api_status.get('message', '')}")
+        st.error(f"Feed Status: Error — {api_status.get('message', '')}")
     else:
-        st.info("API Status: Waiting for first check")
+        st.info("Feed Status: Waiting for first check")
     if api_status.get("last_checked_utc"):
         st.caption(f"Last checked (UTC): {api_status['last_checked_utc']}")
 
 with col2:
-    st.metric("Daily API Calls Used", f"{api_calls} / 800")
+    st.metric("Twelve Data Calls Today", f"{api_calls} / 800")
     st.progress(min(1.0, api_calls / 800.0))
 
 st.divider()
@@ -47,8 +47,8 @@ st.divider()
 # Current market & VMA metrics
 if snapshot:
     m1, m2, m3 = st.columns(3)
-    m1.metric("XAU/USD Close", f"${snapshot['close']:.2f}")
-    m2.metric("VWEMA Value", f"{snapshot['vwema']:.4f}")
+    m1.metric("XAU/USD Close", f"${snapshot['close']:,.2f}")
+    m2.metric("VWEMA Value", f"{snapshot['vwema']:,.4f}")
 
     color = snapshot.get("curr_color", "UNKNOWN")
     with m3:
@@ -65,7 +65,8 @@ if snapshot:
                 "background:#dc2626;color:#fff;font-weight:700;font-size:16px;'>RED (BEAR)</div>",
                 unsafe_allow_html=True,
             )
-    st.caption(f"Latest closed 15m candle (UTC): `{snapshot['candle_time']}`")
+    src_info = f" | Source: `{snapshot['data_source']}`" if snapshot.get("data_source") else ""
+    st.caption(f"Latest closed 15m candle (UTC): `{snapshot['candle_time']}`{src_info}")
 else:
     st.info("No candle snapshot yet. Start `main.py` or click **Fetch Live Now** below.")
 
@@ -103,7 +104,7 @@ with b1:
             st.error(f"Test email failed: {exc}")
 
 with b2:
-    if st.button("Fetch Live Now (1 API Call)", use_container_width=True):
+    if st.button("Fetch Live Now", use_container_width=True):
         try:
             run_check_cycle(config, send_test_email=False)
             st.rerun()
