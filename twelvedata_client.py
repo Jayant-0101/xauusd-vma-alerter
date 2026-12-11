@@ -170,7 +170,7 @@ def _parse_biquote_payload(
 
 def fetch_biquote_candles(
     symbol: str = "XAU/USD",
-    interval: str = "15min",
+    interval: str = "5min",
     outputsize: int = 500,
     timeout: int = 8,
     now_utc: Optional[datetime] = None,
@@ -229,7 +229,7 @@ def fetch_biquote_candles(
 def fetch_closed_candles(
     api_key: str,
     symbol: str = "XAU/USD",
-    interval: str = "15min",
+    interval: str = "5min",
     outputsize: int = 500,
     timeout: int = 8,
     now_utc: Optional[datetime] = None,
@@ -295,7 +295,7 @@ def fetch_closed_candles(
 def fetch_candles_with_source(
     api_key: str = "",
     symbol: str = "XAU/USD",
-    interval: str = "15min",
+    interval: str = "5min",
     outputsize: int = 500,
     data_source: str = "auto",
     timeout: int = 8,

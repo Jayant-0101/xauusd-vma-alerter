@@ -1,4 +1,4 @@
-"""24/7 XAU/USD 15m VWEMA candle-close alerter."""
+"""24/7 XAU/USD 5m VWEMA candle-close alerter."""
 
 from __future__ import annotations
 
@@ -19,7 +19,11 @@ from chart import render_vma_chart
 from indicator import evaluate_vma
 from notifier import send_all_alerts
 from state_store import append_alert, load_state, record_api_call, save_state
-from twelvedata_client import fetch_candles_with_source
+from twelvedata_client import (
+    _parse_interval_minutes,
+    _to_biquote_interval,
+    fetch_candles_with_source,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,7 +48,7 @@ class Config:
     gmail_app_password: str
     alert_recipient_email: str
     symbol: str = "XAU/USD"
-    interval: str = "15min"
+    interval: str = "5min"
     outputsize: int = 500
     poll_delay_seconds: int = 1
     skip_weekends: bool = True
@@ -62,7 +66,7 @@ class Config:
             gmail_app_password=os.getenv("GMAIL_APP_PASSWORD", "").strip(),
             alert_recipient_email=os.getenv("ALERT_RECIPIENT_EMAIL", "").strip(),
             symbol=os.getenv("SYMBOL", "XAU/USD").strip(),
-            interval=os.getenv("INTERVAL", "15min").strip(),
+            interval=os.getenv("INTERVAL", "5min").strip(),
             outputsize=int(os.getenv("OUTPUTSIZE", "500")),
             poll_delay_seconds=int(os.getenv("POLL_DELAY_SECONDS", "1")),
             skip_weekends=os.getenv("SKIP_WEEKENDS", "true").strip().lower() in ("1", "true", "yes"),
@@ -77,7 +81,7 @@ _NY_TZ = ZoneInfo("America/New_York")
 
 
 def is_gold_market_closed_utc(now_utc: datetime) -> bool:
-    """Return True during the NY weekend Gold closure (Fri 17:15 ET - Sun 18:00 ET)."""
+    """Return True during NY weekend closure (Fri 17:15 - Sun 18:00 ET) or daily rollover (17:05 - 18:00 ET)."""
     et_now = now_utc.astimezone(_NY_TZ)
     wd = et_now.weekday()  # Mon=0 .. Sun=6
     hm = et_now.hour * 60 + et_now.minute
@@ -87,17 +91,27 @@ def is_gold_market_closed_utc(now_utc: datetime) -> bool:
         return True
     if wd == 6 and hm < 18 * 60:
         return True
+    # Daily NY rollover break (17:00-18:00 ET); allow 17:00-17:04 so the 16:55-17:00 bar close is fetched.
+    if 17 * 60 + 5 <= hm < 18 * 60:
+        return True
     return False
 
 
-def next_15m_wake_utc(now_utc: datetime, delay_seconds: int = 4) -> datetime:
-    """Compute the next :00/:15/:30/:45 UTC boundary plus delay_seconds."""
-    floored_minute = (now_utc.minute // 15) * 15
-    current_boundary = now_utc.replace(minute=floored_minute, second=0, microsecond=0)
+def next_candle_wake_utc(
+    now_utc: datetime,
+    interval_minutes: int = 5,
+    delay_seconds: int = 1,
+) -> datetime:
+    """Compute the next candle-close boundary for interval_minutes plus delay_seconds."""
+    total_minutes = now_utc.hour * 60 + now_utc.minute
+    floored_total = (total_minutes // interval_minutes) * interval_minutes
+    current_boundary = now_utc.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(
+        minutes=floored_total
+    )
     candidate = current_boundary + timedelta(seconds=delay_seconds)
     if now_utc < candidate:
         return candidate
-    return current_boundary + timedelta(minutes=15, seconds=delay_seconds)
+    return current_boundary + timedelta(minutes=interval_minutes, seconds=delay_seconds)
 
 
 def run_check_cycle(
@@ -170,7 +184,7 @@ def run_check_cycle(
     )
 
     if send_test_email:
-        tf_label = "15m" if config.interval == "15min" else config.interval
+        tf_label = _to_biquote_interval(config.interval)
         sig_label = signal_name or ("BULLISH" if curr_color == "GREEN" else "BEARISH")
         chart_png = render_vma_chart(
             df=result["df"],
@@ -218,7 +232,7 @@ def run_check_cycle(
             logger.info("Duplicate candle %s already alerted; skipping email.", candle_time)
         else:
             logger.info("VMA flip detected (%s)! Rendering chart & sending alerts in parallel...", signal_name)
-            tf_label = "15m" if config.interval == "15min" else config.interval
+            tf_label = _to_biquote_interval(config.interval)
             chart_png = render_vma_chart(
                 df=result["df"],
                 symbol=config.symbol,
@@ -282,9 +296,10 @@ def run_check_cycle(
 
 
 def run_scheduler(config: Config) -> None:
-    """Run 24/7 loop synced to 15-minute candle closes."""
+    """Run 24/7 loop synced to configured candle closes (default 5-minute)."""
     signal.signal(signal.SIGINT, _handle_shutdown)
     signal.signal(signal.SIGTERM, _handle_shutdown)
+    interval_minutes = _parse_interval_minutes(config.interval)
 
     logger.info(
         "Starting %s %s VWEMA alerter (delay=%ds, skip_weekends=%s)",
@@ -306,7 +321,11 @@ def run_scheduler(config: Config) -> None:
 
     while _RUNNING:
         now_utc = datetime.now(timezone.utc)
-        wake_utc = next_15m_wake_utc(now_utc, config.poll_delay_seconds)
+        wake_utc = next_candle_wake_utc(
+            now_utc,
+            interval_minutes=interval_minutes,
+            delay_seconds=config.poll_delay_seconds,
+        )
         sleep_seconds = max(1.0, (wake_utc - now_utc).total_seconds())
         logger.info("Next check scheduled at %s UTC (in %.1fs)", wake_utc.strftime("%H:%M:%S"), sleep_seconds)
 
@@ -320,10 +339,12 @@ def run_scheduler(config: Config) -> None:
 
         check_now = datetime.now(timezone.utc)
         if config.skip_weekends and is_gold_market_closed_utc(check_now):
-            logger.info("Weekend market closure — skipping API call.")
+            logger.info("Market closed (weekend / NY rollover) — skipping API call.")
             continue
 
-        expected_latest_open = wake_utc.replace(second=0, microsecond=0) - timedelta(minutes=15)
+        expected_latest_open = wake_utc.replace(second=0, microsecond=0) - timedelta(
+            minutes=interval_minutes
+        )
         try:
             run_check_cycle(config, expected_latest_open=expected_latest_open)
         except Exception:
@@ -372,7 +393,7 @@ def replay_date_flip(config: Config, target_date: str) -> None:
     candle_dt = curr_row["datetime"]
     candle_time = candle_dt.isoformat() if hasattr(candle_dt, "isoformat") else str(candle_dt)
 
-    tf_label = "15m" if config.interval == "15min" else config.interval
+    tf_label = _to_biquote_interval(config.interval)
     df_at_flip = data.iloc[: flip_idx + 1].copy()
 
     logger.info(
@@ -427,7 +448,7 @@ def replay_date_flip(config: Config, target_date: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="XAU/USD 15m VWEMA Color-Flip Email Alerter")
+    parser = argparse.ArgumentParser(description="XAU/USD 5m VWEMA Color-Flip Email Alerter")
     parser.add_argument(
         "--test-email",
         action="store_true",

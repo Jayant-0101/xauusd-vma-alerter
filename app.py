@@ -1,4 +1,4 @@
-"""Minimalist Streamlit dashboard for monitoring XAU/USD 15m VWEMA alerts."""
+"""Minimalist Streamlit dashboard for monitoring XAU/USD 5m VWEMA alerts."""
 
 from __future__ import annotations
 
@@ -8,17 +8,20 @@ import streamlit as st
 from main import Config, run_check_cycle
 from notifier import send_all_alerts
 from state_store import load_state
+from twelvedata_client import _to_biquote_interval
+
+config = Config.from_env()
+tf_label = _to_biquote_interval(config.interval)
 
 st.set_page_config(
-    page_title="XAU/USD 15m VMA Alerter",
+    page_title=f"XAU/USD {tf_label} VMA Alerter",
     page_icon="📈",
     layout="centered",
 )
 
-config = Config.from_env()
 state = load_state(config.state_file)
 
-st.title("XAU/USD 15m VWEMA Alerter")
+st.title(f"XAU/USD {tf_label} VWEMA Alerter")
 st.caption("Reads local state from the background scheduler (0 extra API calls on refresh).")
 
 api_status = state.get("api_status", {})
@@ -66,7 +69,7 @@ if snapshot:
                 unsafe_allow_html=True,
             )
     src_info = f" | Source: `{snapshot['data_source']}`" if snapshot.get("data_source") else ""
-    st.caption(f"Latest closed 15m candle (UTC): `{snapshot['candle_time']}`{src_info}")
+    st.caption(f"Latest closed {tf_label} candle (UTC): `{snapshot['candle_time']}`{src_info}")
 else:
     st.info("No candle snapshot yet. Start `main.py` or click **Fetch Live Now** below.")
 
@@ -83,7 +86,7 @@ with b1:
                     gmail_app_password=config.gmail_app_password,
                     recipient_email=config.alert_recipient_email,
                     symbol=config.symbol,
-                    timeframe="15m",
+                    timeframe=tf_label,
                     signal=snapshot.get("signal") or ("BULLISH" if snapshot["curr_color"] == "GREEN" else "BEARISH"),
                     curr_color=snapshot["curr_color"],
                     prev_color=snapshot["prev_color"],

@@ -1,7 +1,7 @@
-name: XAU/USD 15m VMA Alerter
+name: XAU/USD 5m VMA Alerter
 
 on:
-  # Triggered via external cron (e.g. cron-job.org) or manually via workflow_dispatch
+  # Triggered via external cron every 5m (e.g. cron-job.org) or manually via workflow_dispatch
   workflow_dispatch:
     inputs:
       test_email:
@@ -15,25 +15,60 @@ on:
         default: ""
         type: string
 
+concurrency:
+  group: vma-alerter-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   check-vma:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 2
 
     steps:
+      - name: Check market hours
+        id: market_check
+        run: |
+          if [ "${{ github.event.inputs.test_email }}" = "true" ] || [ -n "${{ github.event.inputs.replay_date }}" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import os
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+
+          et = datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York"))
+          wd, hm = et.weekday(), et.hour * 60 + et.minute
+          closed = (
+              (wd == 4 and hm >= 17 * 60 + 15)
+              or wd == 5
+              or (wd == 6 and hm < 18 * 60)
+              or (17 * 60 + 5 <= hm < 18 * 60)
+          )
+          print(f"ET={et.isoformat()} closed={closed}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"should_run={'false' if closed else 'true'}\n")
+          PY
+        env:
+          PYTHONPATH: ""
+
       - name: Checkout repository
+        if: steps.market_check.outputs.should_run == 'true'
         uses: actions/checkout@v4
 
       - name: Set up Python
+        if: steps.market_check.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: "pip"
 
       - name: Install dependencies
-        run: pip install requests pandas numpy python-dotenv matplotlib
+        if: steps.market_check.outputs.should_run == 'true'
+        run: pip install -r requirements.txt
 
       - name: Restore VMA state
+        if: steps.market_check.outputs.should_run == 'true'
         uses: actions/cache@v4
         with:
           path: data
@@ -42,6 +77,7 @@ jobs:
             vma-state-
 
       - name: Run VMA check
+        if: steps.market_check.outputs.should_run == 'true'
         env:
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
@@ -49,6 +85,10 @@ jobs:
           ALERT_RECIPIENT_EMAIL: ${{ secrets.ALERT_RECIPIENT_EMAIL }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: https://ntfy.sh
+          INTERVAL: 5min
+          OUTPUTSIZE: "500"
+          DATA_SOURCE: auto
+          SKIP_WEEKENDS: "true"
         run: |
           if [ -n "${{ github.event.inputs.replay_date }}" ]; then
             python main.py --replay-date "${{ github.event.inputs.replay_date }}"

@@ -1,12 +1,12 @@
-# XAU/USD 15m VWEMA Color-Flip Email Alerter
+# XAU/USD 5m VWEMA Color-Flip Email Alerter
 
-A lightweight, free-to-run Python application that monitors **XAU/USD (Gold) 15-minute candlesticks** via Twelve Data's free REST API, computes the **VWEMA (Variable Moving Average)** line, and sends an instant **Gmail** alert whenever the line flips **Red → Green** (Bullish) or **Green → Red** (Bearish).
+A lightweight, free-to-run Python application that monitors **XAU/USD (Gold) 5-minute candlesticks** via `biquote.io` (tick-volume primary) and Twelve Data's free REST API (fallback), computes the **VWEMA (Variable Moving Average)** line, and sends an instant **Gmail** + **ntfy.sh** alert whenever the line flips **Red → Green** (Bullish) or **Green → Red** (Bearish).
 
 ## How It Minimizes API Calls
-- **Candle-Close Sync**: Polls only at `:00`, `:15`, `:30`, and `:45` (+4 seconds) UTC — at most **96 API calls/day** out of Twelve Data's **800/day** free tier.
-- **Weekend Skip (`SKIP_WEEKENDS=true`)**: Skips polling when Gold is closed (Fri 22:15 UTC – Sun 21:45 UTC), bringing average usage down to **~68 calls/day**.
+- **Candle-Close Sync**: Polls only at 5-minute boundaries (`:00`, `:05`, `:10`, ..., `:55` +1s UTC) — at most **288 cycles/day** (well within Twelve Data's **800/day** free tier even as fallback, and **0 Twelve Data calls** when `biquote.io` is primary).
+- **Weekend & Rollover Skip (`SKIP_WEEKENDS=true`)**: Skips polling when Gold is closed (Fri 17:15 ET – Sun 18:00 ET and daily NY rollover 17:05–18:00 ET), bringing weekday usage down to **276 calls/day** and weekly average to **~197 calls/day**.
 - **Zero-API Dashboard**: `app.py` reads from `data/state.json` written by `main.py`, so refreshing the dashboard uses **0 extra API calls**.
-- **Confirmed Closed Bars Only**: Drops any currently forming bar (`now_utc < bar_open + 15m`) and tracks `last_alerted_candle_time` so duplicate emails are never sent.
+- **Confirmed Closed Bars Only**: Drops any currently forming bar (`now_utc < bar_open + 5m`) and tracks `last_alerted_candle_time` so duplicate emails are never sent.
 
 ---
 

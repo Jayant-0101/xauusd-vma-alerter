@@ -36,8 +36,8 @@ ALERT_RECIPIENT_EMAIL=${RECIPIENT_EMAIL}
 NTFY_TOPIC=${NTFY_TOPIC}
 NTFY_SERVER=https://ntfy.sh
 SYMBOL=XAU/USD
-INTERVAL=15min
-OUTPUTSIZE=100
+INTERVAL=5min
+OUTPUTSIZE=500
 POLL_DELAY_SECONDS=1
 SKIP_WEEKENDS=true
 STATE_FILE=data/state.json
@@ -53,7 +53,7 @@ echo "==> [5/5] Registering 24/7 systemd service (vma-alerter)..."
 SERVICE_USER="$(whoami)"
 sudo tee /etc/systemd/system/vma-alerter.service > /dev/null <<EOF
 [Unit]
-Description=XAU/USD 15m VWEMA Alerter
+Description=XAU/USD 5m VWEMA Alerter
 After=network-online.target
 Wants=network-online.target
 
