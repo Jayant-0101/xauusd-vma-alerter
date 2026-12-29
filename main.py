@@ -17,6 +17,13 @@ from dotenv import load_dotenv
 
 from chart import render_vma_chart
 from indicator import evaluate_vma
+from mt5_trader import (
+    execute_vma_demo_trade,
+    get_open_positions,
+    is_in_ist_blackout,
+    manage_open_positions,
+    verify_demo_account,
+)
 from notifier import send_all_alerts
 from state_store import append_alert, load_state, record_api_call, save_state
 from twelvedata_client import (
@@ -24,6 +31,7 @@ from twelvedata_client import (
     _to_biquote_interval,
     fetch_candles_with_source,
 )
+from update_gatekeeper import DEFAULT_WINDOW_SECONDS, publish_signal_alert, update_gatekeeper
 
 logging.basicConfig(
     level=logging.INFO,
@@ -56,6 +64,21 @@ class Config:
     ntfy_topic: str = ""
     ntfy_server: str = "https://ntfy.sh"
     data_source: str = "auto"
+    mt5_trading_enabled: bool = False
+    metaapi_token: str = ""
+    metaapi_account_id: str = ""
+    metaapi_region: str = "new-york"
+    mt5_symbol: str = "XAUUSD"
+    mt5_max_loss_usd: float = 50.0
+    mt5_breakeven_trigger_usd: float = 50.0
+    mt5_be_lock_profit_usd: float = 5.0
+    mt5_contract_size: float = 100.0
+    mt5_account_leverage: int = 30
+    mt5_margin_usage_cap: float = 90.0
+    mt5_use_ist_blackout: bool = True
+    firebase_db_url: str = ""
+    firebase_auth_token: str = ""
+    gatekeeper_window_seconds: int = DEFAULT_WINDOW_SECONDS
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -74,6 +97,25 @@ class Config:
             ntfy_topic=os.getenv("NTFY_TOPIC", "").strip(),
             ntfy_server=os.getenv("NTFY_SERVER", "https://ntfy.sh").strip(),
             data_source=os.getenv("DATA_SOURCE", "auto").strip().lower(),
+            mt5_trading_enabled=(os.getenv("MT5_TRADING_ENABLED") or "false").strip().lower()
+            in ("1", "true", "yes"),
+            metaapi_token=os.getenv("METAAPI_TOKEN", "").strip(),
+            metaapi_account_id=os.getenv("METAAPI_ACCOUNT_ID", "").strip(),
+            metaapi_region=(os.getenv("METAAPI_REGION") or "new-york").strip().lower(),
+            mt5_symbol=(os.getenv("MT5_SYMBOL") or "XAUUSD").strip(),
+            mt5_max_loss_usd=float((os.getenv("MT5_MAX_LOSS_USD") or "50").strip()),
+            mt5_breakeven_trigger_usd=float((os.getenv("MT5_BREAKEVEN_TRIGGER_USD") or "50").strip()),
+            mt5_be_lock_profit_usd=float((os.getenv("MT5_BE_LOCK_PROFIT_USD") or "5").strip()),
+            mt5_contract_size=float((os.getenv("MT5_CONTRACT_SIZE") or "100").strip()),
+            mt5_account_leverage=int((os.getenv("MT5_ACCOUNT_LEVERAGE") or "30").strip()),
+            mt5_margin_usage_cap=float((os.getenv("MT5_MARGIN_USAGE_CAP") or "90").strip()),
+            mt5_use_ist_blackout=(os.getenv("MT5_USE_IST_BLACKOUT") or "true").strip().lower()
+            in ("1", "true", "yes"),
+            firebase_db_url=os.getenv("FIREBASE_DB_URL", "").strip(),
+            firebase_auth_token=os.getenv("FIREBASE_AUTH_TOKEN", "").strip(),
+            gatekeeper_window_seconds=int(
+                (os.getenv("GATEKEEPER_WINDOW_SECONDS") or str(DEFAULT_WINDOW_SECONDS)).strip()
+            ),
         )
 
 
@@ -227,11 +269,53 @@ def run_check_cycle(
         save_state(config.state_file, state)
         return result
 
+    mt5_trade_state = state.setdefault("mt5_trade_state", {})
+    if config.mt5_trading_enabled and not send_test_email:
+        try:
+            in_blackout_now = config.mt5_use_ist_blackout and is_in_ist_blackout()
+            mgmt = manage_open_positions(
+                token=config.metaapi_token,
+                account_id=config.metaapi_account_id,
+                region=config.metaapi_region,
+                mt5_symbol=config.mt5_symbol,
+                close_price=close_price,
+                trade_state=mt5_trade_state,
+                be_trigger_usd=config.mt5_breakeven_trigger_usd,
+                be_lock_profit_usd=config.mt5_be_lock_profit_usd,
+                contract_size=config.mt5_contract_size,
+                flip_signal=signal_name,
+                in_blackout=in_blackout_now,
+            )
+            for item in mgmt.get("trailed", []):
+                logger.info(
+                    "MT5 DEMO BE lock (+$%.2f): position=%s SL -> %.2f (profit=$%.2f)",
+                    config.mt5_be_lock_profit_usd,
+                    item["position_id"],
+                    item["new_sl"],
+                    item["profit"],
+                )
+            for pos_id in mgmt.get("closed_by_sl", []):
+                logger.info("MT5 DEMO close-confirmed SL closed position=%s", pos_id)
+        except Exception as exc:
+            logger.error("MT5 DEMO position management failed: %s", exc)
+
     if signal_name in ("BULLISH", "BEARISH"):
         if state.get("last_alerted_candle_time") == candle_time:
             logger.info("Duplicate candle %s already alerted; skipping email.", candle_time)
         else:
             logger.info("VMA flip detected (%s)! Rendering chart & sending alerts in parallel...", signal_name)
+            if config.firebase_db_url and state.get("last_gatekeeper_candle_time") != candle_time:
+                gk_signal = "GREEN_FLIP" if signal_name == "BULLISH" else "RED_FLIP"
+                try:
+                    update_gatekeeper(
+                        signal=gk_signal,
+                        window_seconds=config.gatekeeper_window_seconds,
+                        firebase_db_url=config.firebase_db_url,
+                        auth_token=config.firebase_auth_token,
+                    )
+                    state["last_gatekeeper_candle_time"] = candle_time
+                except Exception as exc:
+                    logger.error("Failed to update MT5 Gatekeeper: %s", exc)
             tf_label = _to_biquote_interval(config.interval)
             chart_png = render_vma_chart(
                 df=result["df"],
@@ -244,6 +328,26 @@ def run_check_cycle(
                 candle_time=candle_time,
                 source_label=source_name,
             )
+            if config.firebase_db_url:
+                gk_signal = "GREEN_FLIP" if signal_name == "BULLISH" else "RED_FLIP"
+                try:
+                    publish_signal_alert(
+                        signal=gk_signal,
+                        symbol=config.symbol,
+                        timeframe=tf_label,
+                        curr_color=curr_color,
+                        prev_color=prev_color,
+                        close_price=close_price,
+                        vwema_value=vwema_val,
+                        candle_time=candle_time,
+                        chart_png=chart_png,
+                        window_seconds=config.gatekeeper_window_seconds,
+                        is_test=False,
+                        firebase_db_url=config.firebase_db_url,
+                        auth_token=config.firebase_auth_token,
+                    )
+                except Exception as exc:
+                    logger.error("Failed to publish Gatekeeper rich alert: %s", exc)
             results = send_all_alerts(
                 gmail_user=config.gmail_user,
                 gmail_app_password=config.gmail_app_password,
@@ -276,6 +380,42 @@ def run_check_cycle(
                 else:
                     logger.error("Failed to send ntfy push: %s", ntfy_err)
 
+            mt5_trade: Optional[Dict[str, Any]] = None
+            if config.mt5_trading_enabled:
+                try:
+                    mt5_trade = execute_vma_demo_trade(
+                        token=config.metaapi_token,
+                        account_id=config.metaapi_account_id,
+                        region=config.metaapi_region,
+                        mt5_symbol=config.mt5_symbol,
+                        signal=signal_name,
+                        close_price=close_price,
+                        candle_low=result["low"],
+                        candle_high=result["high"],
+                        trade_state=mt5_trade_state,
+                        fixed_risk_usd=config.mt5_max_loss_usd,
+                        account_leverage=config.mt5_account_leverage,
+                        margin_usage_cap=config.mt5_margin_usage_cap,
+                        contract_size=config.mt5_contract_size,
+                        respect_ist_blackout=config.mt5_use_ist_blackout,
+                    )
+                    if mt5_trade.get("executed"):
+                        logger.info(
+                            "MT5 DEMO %s %s (%.2f lots) | CloseSL=%.2f | HardSL=%.2f | risk=$%.2f | orderId=%s",
+                            mt5_trade.get("action"),
+                            mt5_trade.get("symbol"),
+                            mt5_trade.get("volume", 0.0),
+                            mt5_trade.get("close_sl", 0.0),
+                            mt5_trade.get("hard_sl", 0.0),
+                            mt5_trade.get("risk_usd", 0.0),
+                            mt5_trade.get("order_id"),
+                        )
+                    else:
+                        logger.info("MT5 DEMO trade skipped: %s", mt5_trade.get("skipped_reason"))
+                except Exception as exc:
+                    mt5_trade = {"executed": False, "error": str(exc)}
+                    logger.error("MT5 DEMO trade failed: %s", exc)
+
             append_alert(
                 state,
                 {
@@ -288,6 +428,7 @@ def run_check_cycle(
                     "vwema": vwema_val,
                     "email_sent": email_ok,
                     "error": err_msg,
+                    "mt5_trade": mt5_trade,
                 },
             )
 
@@ -470,9 +611,37 @@ def main() -> int:
         default="",
         help="Replay the last color flip on YYYY-MM-DD (UTC) as a real alert with chart.",
     )
+    parser.add_argument(
+        "--test-mt5",
+        action="store_true",
+        help="Verify MetaApi MT5 DEMO account connectivity and open positions without placing a trade.",
+    )
     args = parser.parse_args()
 
     config = Config.from_env()
+
+    if args.test_mt5:
+        info = verify_demo_account(
+            token=config.metaapi_token,
+            account_id=config.metaapi_account_id,
+            region=config.metaapi_region,
+        )
+        positions = get_open_positions(
+            token=config.metaapi_token,
+            account_id=config.metaapi_account_id,
+            region=config.metaapi_region,
+            symbol=config.mt5_symbol,
+        )
+        logger.info(
+            "MT5 DEMO connected: login=%s | server=%s | balance=%.2f %s | open %s positions=%d",
+            info.get("login"),
+            info.get("server"),
+            float(info.get("balance", 0.0)),
+            info.get("currency", ""),
+            config.mt5_symbol,
+            len(positions),
+        )
+        return 0
 
     if args.replay_date:
         replay_date_flip(config, args.replay_date.strip())

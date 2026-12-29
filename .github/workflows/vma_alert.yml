@@ -14,6 +14,11 @@ on:
         required: false
         default: ""
         type: string
+      test_mt5:
+        description: "Verify MetaApi MT5 DEMO account connection"
+        required: false
+        default: "false"
+        type: boolean
 
 concurrency:
   group: vma-alerter-${{ github.ref }}
@@ -28,7 +33,7 @@ jobs:
       - name: Check market hours
         id: market_check
         run: |
-          if [ "${{ github.event.inputs.test_email }}" = "true" ] || [ -n "${{ github.event.inputs.replay_date }}" ]; then
+          if [ "${{ github.event.inputs.test_email }}" = "true" ] || [ "${{ github.event.inputs.test_mt5 }}" = "true" ] || [ -n "${{ github.event.inputs.replay_date }}" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -89,9 +94,26 @@ jobs:
           OUTPUTSIZE: "500"
           DATA_SOURCE: auto
           SKIP_WEEKENDS: "true"
+          MT5_TRADING_ENABLED: ${{ secrets.MT5_TRADING_ENABLED }}
+          METAAPI_TOKEN: ${{ secrets.METAAPI_TOKEN }}
+          METAAPI_ACCOUNT_ID: ${{ secrets.METAAPI_ACCOUNT_ID }}
+          METAAPI_REGION: ${{ secrets.METAAPI_REGION }}
+          MT5_SYMBOL: ${{ secrets.MT5_SYMBOL }}
+          MT5_MAX_LOSS_USD: ${{ secrets.MT5_MAX_LOSS_USD }}
+          MT5_BREAKEVEN_TRIGGER_USD: ${{ secrets.MT5_BREAKEVEN_TRIGGER_USD }}
+          MT5_BE_LOCK_PROFIT_USD: ${{ secrets.MT5_BE_LOCK_PROFIT_USD }}
+          MT5_CONTRACT_SIZE: ${{ secrets.MT5_CONTRACT_SIZE }}
+          MT5_ACCOUNT_LEVERAGE: ${{ secrets.MT5_ACCOUNT_LEVERAGE }}
+          MT5_MARGIN_USAGE_CAP: ${{ secrets.MT5_MARGIN_USAGE_CAP }}
+          MT5_USE_IST_BLACKOUT: ${{ secrets.MT5_USE_IST_BLACKOUT }}
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_DB_URL }}
+          FIREBASE_AUTH_TOKEN: ${{ secrets.FIREBASE_AUTH_TOKEN }}
+          GATEKEEPER_WINDOW_SECONDS: "1800"
         run: |
           if [ -n "${{ github.event.inputs.replay_date }}" ]; then
             python main.py --replay-date "${{ github.event.inputs.replay_date }}"
+          elif [ "${{ github.event.inputs.test_mt5 }}" = "true" ]; then
+            python main.py --test-mt5
           elif [ "${{ github.event.inputs.test_email }}" = "true" ]; then
             python main.py --test-email
           else

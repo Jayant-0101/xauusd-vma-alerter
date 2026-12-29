@@ -10,23 +10,23 @@ import pandas as pd
 
 def evaluate_vma(
     df: pd.DataFrame,
-    length: int = 34,
-    vol_len: int = 34,
+    length: int = 21,
+    vol_len: int = 21,
     min_alpha_mul: float = 0.3,
     max_alpha_mul: float = 3.0,
-    smooth_len: int = 3,
+    slope_lookback: int = 3,
+    smooth_len: int = 1,
 ) -> Dict[str, Any]:
     """Compute VWEMA and detect Red/Green color flips on the latest closed candle.
 
-    Mirrors the Pine Script core:
+    Mirrors the Pine Script v5 core:
       avgVol    = ta.sma(volume, volLen)
       volRatio  = avgVol > 0 ? volume / avgVol : 1.0
       alphaMul  = math.max(minAlphaMul, math.min(maxAlphaMul, volRatio))
       baseAlpha = 2.0 / (length + 1)
       alpha     = math.min(0.95, baseAlpha * alphaMul)
-      vwemaRaw := na(vwemaRaw[1]) ? close : vwemaRaw[1] + alpha * (close - vwemaRaw[1])
-      vwema     = smoothLen > 1 ? ta.ema(vwemaRaw, smoothLen) : vwemaRaw
-      isGreen   = vwema > vwema[2]
+      vwema    := na(vwema[1]) ? close : vwema[1] + alpha * (close - vwema[1])
+      isGreen   = vwema > vwema[slopeLookback]
     """
     if df is None or len(df) < 4:
         raise ValueError("At least 4 closed candles are required to evaluate VWEMA.")
@@ -62,7 +62,7 @@ def evaluate_vma(
 
     data["vwema_raw"] = vwema_raw
     data["vwema"] = vwema
-    data["is_green"] = data["vwema"] > data["vwema"].shift(2)
+    data["is_green"] = data["vwema"] > data["vwema"].shift(slope_lookback)
     data["vma_color"] = np.where(data["is_green"], "GREEN", "RED")
 
     curr_row = data.iloc[-1]
@@ -87,6 +87,8 @@ def evaluate_vma(
         "df": data,
         "candle_time": candle_time,
         "close": float(curr_row["close"]),
+        "low": float(curr_row["low"]),
+        "high": float(curr_row["high"]),
         "vwema": float(curr_row["vwema"]),
         "prev_vwema": float(prev_row["vwema"]),
         "curr_color": curr_color,

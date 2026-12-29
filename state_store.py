@@ -24,6 +24,7 @@ def _default_state() -> Dict[str, Any]:
         },
         "latest_snapshot": None,
         "alert_history": [],
+        "mt5_trade_state": {},
     }
 
 
@@ -48,6 +49,7 @@ def load_state(state_file: str) -> Dict[str, Any]:
     state.setdefault("api_status", {"connected": None, "message": "Unknown", "last_checked_utc": None})
     state.setdefault("latest_snapshot", None)
     state.setdefault("alert_history", [])
+    state.setdefault("mt5_trade_state", {})
     return state
 
 
